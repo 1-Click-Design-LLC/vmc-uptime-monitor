@@ -1,0 +1,96 @@
+# VMC external uptime monitor (free: public repo → GitHub-hosted runner minutes are free).
+# Plain GET of public front pages only (no side-effect endpoints). On failure it opens one issue per site, comments
+# only when the failure changes or at most hourly (certificate warnings at most daily), and closes the issue when the
+# site recovers. Issue notifications reach everyone watching this repository.
+name: uptime
+on:
+  schedule:
+    - cron: '7-59/10 * * * *'   # every 10 min, off the congested :00 slots; GitHub may still delay runs
+  workflow_dispatch:
+    inputs:
+      test_blackhole:
+        description: 'Also probe an unreachable test address (proves a whole-host outage still alerts)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  issues: write     # open/comment/close the alert issues
+  actions: write    # keep-alive: GitHub disables schedules after 60 days without repo activity
+concurrency: { group: uptime, cancel-in-progress: false }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Probe sites (in parallel)
+        env: { TEST_BLACKHOLE: "${{ inputs.test_blackhole }}" }
+        shell: bash
+        run: |
+          set -u
+          # name|url|text that must appear in the first 4 KB of the body
+          SITES='platform|https://platform.virtualmarketcenter.com/|<div id="app"
+          meet|https://meet.virtualmarketcenter.com/|<html
+          mytoparts|https://mytoparts.com/|<html
+          v2-mytoparts|https://v2.mytoparts.com/|<html
+          ar|https://ar.virtualmarketcenter.com/|<html
+          api|https://api.virtualmarketcenter.com/|
+          email-service|https://microservice-email.1clickdesign.com/|one-click-design-email
+          payment-service|https://microservice-payment.1clickdesign.com/|one-click-design-payment
+          meet-server|https://meet-server.virtualmarketcenter.com/|<html'
+          [ "${TEST_BLACKHOLE:-false}" = true ] && SITES="$SITES
+          test-blackhole|https://10.255.255.1/|<html"
+          probe() { # worst case per site: 3 × (10 s connect … 20 s total) + 2 × 10 s sleep + 10 s TLS ≈ 90 s
+            local name=$1 url=$2 marker=$3 ok=0 detail='' code
+            for attempt in 1 2 3; do   # 3 tries, 10 s apart, so a single blip is not an alert
+              code=$(curl -sS -L --connect-timeout 10 --max-time 20 -A 'vmc-uptime-monitor/1.0' -o "b-$name" -w '%{http_code}' "$url" 2>"e-$name") || code=000
+              if [ "$code" = 200 ] && { [ -z "$marker" ] || head -c 4096 "b-$name" | grep -qF -- "$marker"; }; then ok=1; break; fi
+              detail="HTTP $code $(head -c 160 "e-$name" | tr -d '\n|' | sed -E 's/[0-9]+ (ms|milliseconds)/N ms/g; s/[0-9]+ (out of [0-9]+ )?bytes/N bytes/g')"; [ "$code" = 200 ] && detail="HTTP 200 but expected content missing"
+              [ $attempt -lt 3 ] && sleep 10
+            done
+            local host end left=''
+            host=$(echo "$url" | sed -E 's#https://([^/]+)/.*#\1#')
+            end=$(echo | timeout 10 openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            [ -n "$end" ] && left=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+            if [ $ok = 1 ] && [ -n "$left" ] && [ "$left" -lt 14 ]; then ok=2; detail="TLS certificate expires in $left days"; fi
+            echo "$name|$url|$ok|$detail|${left:-?}" > "r-$name"
+          }
+          while IFS='|' read -r name url marker; do
+            name=$(echo "$name" | xargs); probe "$name" "$url" "$marker" &
+          done <<< "$SITES"
+          wait
+          cat r-* > results.txt
+          cut -d'|' -f1,3,4,5 results.txt | sed 's/|/  ok=/; s/|/  /; s/|/  cert_days=/'
+      - name: Open / update / close alert issues
+        if: always()
+        env: { GH_TOKEN: '${{ github.token }}', REPO: '${{ github.repository }}' }
+        shell: bash
+        run: |
+          set -u
+          [ -f results.txt ] || { echo "no results (probe step did not finish)"; exit 1; }
+          gh issue list -R "$REPO" --state open --limit 200 --json number,title --jq '.[] | "\(.number)|\(.title)"' > open.txt
+          fail=0; now=$(date -u +%s)
+          while IFS='|' read -r name url ok detail left; do
+            open=$(awk -F'|' -v a="DOWN: $name" -v b="CERT: $name" '$2==a || $2==b {print $1; exit}' open.txt)
+            stamp=$(date -u +%FT%TZ)
+            if [ "$ok" = 1 ]; then
+              [ -n "$open" ] && gh issue close -R "$REPO" "$open" -c "Recovered at $stamp (HTTP 200, expected content present; certificate ${left} days)."
+              continue
+            fi
+            fail=1
+            title="DOWN: $name"; gap=3600; [ "$ok" = 2 ] && { title="CERT: $name"; gap=86400; }
+            if [ -z "$open" ]; then
+              gh issue create -R "$REPO" -t "$title" -b "$url failed at $stamp after 3 tries (10 s apart). Detail: $detail. This issue closes automatically when the site recovers."
+              continue
+            fi
+            # comment only when the failure detail changed, or after the quiet gap (1 h DOWN, 24 h CERT)
+            last=$(gh issue view -R "$REPO" "$open" --json body,createdAt,comments --jq '([{body:.body,createdAt:.createdAt}] + .comments) | last | "\(.createdAt)|\(.body)"')
+            last_t=$(date -d "${last%%|*}" +%s 2>/dev/null || echo 0); last_body=${last#*|}
+            if ! printf '%s' "$last_body" | grep -qF -- "Detail: $detail" || [ $(( now - last_t )) -ge $gap ]; then
+              gh issue comment -R "$REPO" "$open" -b "Still failing at $stamp. Detail: $detail"
+            fi
+          done < results.txt
+          exit $fail
+      - name: Keep schedule alive
+        if: always() && github.event_name == 'schedule'
+        env: { GH_TOKEN: '${{ github.token }}', REPO: '${{ github.repository }}' }
+        run: gh api -X PUT "repos/$REPO/actions/workflows/uptime.yml/enable" >/dev/null || true
